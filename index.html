@@ -7,7 +7,7 @@
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
     <title>Lab Calculators</title>
-    <link rel="stylesheet" href="styles.css?v=v-number-1">
+    <link rel="stylesheet" href="styles.css?v=pump-depth-1">
   </head>
   <body>
     <main class="app-shell">
@@ -26,6 +26,10 @@
           <button class="calc-tab" data-calculator="collimation" type="button">
             <span>Collimation / Focus / Telescope</span>
             <small>Includes Rayleigh length and F-number</small>
+          </button>
+          <button class="calc-tab" data-calculator="pump" type="button">
+            <span>Pump Coupling</span>
+            <small>Multimode fiber imaging and focus lens selection</small>
           </button>
           <button class="calc-tab" data-calculator="vnumber" type="button">
             <span>V-number &amp; Supported Modes</span>
@@ -46,6 +50,179 @@
 
         <div class="calculator-stack">
           <button id="backToHome" class="back-home-button" type="button">Back to calculators</button>
+          <article class="calc-panel" id="calc-pump">
+            <div class="calc-heading">
+              <div>
+                <p class="panel-kicker">Multimode pump &middot; Cladding injection</p>
+                <h2>Pump Coupling</h2>
+              </div>
+              <label class="pc-field pc-spacing">Lens spacing L (cm)
+                <input id="pcSpacing" class="text-input" type="number" min="0" step="any" value="50" required aria-describedby="pcSpacingHelp">
+                <small id="pcSpacingHelp">Fixed distance between lens principal planes.</small>
+              </label>
+              <label class="pc-field">Wavelength (nm)
+                <input id="pcWave" class="text-input" type="number" min="0" step="any" value="976" required>
+              </label>
+            </div>
+            <div class="pc-settings">
+              <fieldset>
+                <legend>Pump fiber</legend>
+                <label class="pc-field">Core &Oslash; (&micro;m)<input id="pcCore" class="text-input" type="number" min="0" step="any" value="200" required></label>
+                <label class="pc-field">Output NA<input id="pcNA" class="text-input" type="number" min="0" max="1" step="any" value="0.22" required></label>
+              </fieldset>
+              <fieldset>
+                <legend>Collimating lens</legend>
+                <label class="pc-field">f&#8321; (mm)<input id="pcF1" class="text-input" type="number" min="0" step="any" value="30" required></label>
+                <label class="pc-field">Clear &Oslash; (mm)<input id="pcA1" class="text-input" type="number" min="0" step="any" value="25.4" required></label>
+              </fieldset>
+              <fieldset>
+                <legend>Focus lens</legend>
+                <label class="pc-field">f&#8322; (mm)<input id="pcF2" class="text-input" type="number" min="0" step="any" value="50" placeholder="Optional"></label>
+                <label class="pc-field">Clear &Oslash; (mm)<input id="pcA2" class="text-input" type="number" min="0" step="any" value="25.4" required></label>
+              </fieldset>
+              <fieldset>
+                <legend>Gain fiber <label class="pc-shape"><input type="checkbox" id="pcOctagonal" checked> Octagonal</label></legend>
+                <label class="pc-field"><span id="pcCladLabel">Flat to flat (µm)</span><input id="pcClad" class="text-input" type="number" min="0" step="any" value="400" required></label>
+                <label class="pc-field">Cladding NA<input id="pcAccept" class="text-input" type="number" min="0" max="1" step="any" value="0.46" required></label>
+              </fieldset>
+            </div>
+            <section class="pc-cap" aria-label="Gain fiber endcap">
+              <div class="pc-cap-heading">
+                <label><input type="checkbox" id="pcCapEnabled" checked> Gain fiber endcap</label>
+                <span id="pcIndex"></span>
+                <label id="pcAutoLabel"><input type="checkbox" id="pcAutoTilt" checked> Auto tilt compensation</label>
+              </div>
+              <div id="pcCapFields">
+                <label class="pc-field">Length (mm)<input id="pcLength" class="text-input" type="number" min="0" step="any" value="6" required></label>
+                <label class="pc-field">Silica Ø (µm)<input id="pcDiameter" class="text-input" type="number" min="0" step="any" value="400" required></label>
+                <label class="pc-field">Polish angle (°)<input id="pcPolish" class="text-input" type="number" min="0" max="90" step="any" value="12" required></label>
+                <label class="pc-field">Applied tilt (°)<input id="pcTilt" class="text-input" type="number" step="any" value="0" required></label>
+                <label class="pc-field">Face transmission (%)<input id="pcTransmission" class="text-input" type="number" min="0" max="100" step="any" placeholder="Bare · Fresnel"></label>
+                <label class="pc-field">Outside wall n<input id="pcWallIndex" class="text-input" type="number" min="1" step="any" value="1" required></label>
+                <div class="pc-depth">
+                  <label class="pc-field">Focus depth (mm)<input id="pcDepth" class="text-input" type="number" min="0" max="6" step="any" value="0" required></label>
+                  <div class="pc-depth-track">
+                    <button type="button" id="pcAtFace">Entrance · 0 mm</button>
+                    <input type="range" id="pcDepthSlide" min="0" max="6" step="any" value="0" aria-label="Focus depth from entrance (mm)">
+                    <button type="button" id="pcAtSplice">Splice · 6 mm</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+            <p id="pcError" role="alert" hidden></p>
+            <div id="pcOutput" hidden>
+              <figure class="pc-diagram">
+                <div class="pc-scroll">
+                  <svg id="pcPath" viewBox="0 0 1100 232" role="img" aria-label="Pump relay ray diagram"></svg>
+                </div>
+                <figcaption id="pcCaption"></figcaption>
+              </figure>
+              <section id="pcDetail" hidden aria-label="Endcap ray trace">
+                <figure class="pc-zoom">
+                  <h3>Endcap close-up</h3>
+                  <svg id="pcZoom" viewBox="0 0 630 204" role="img" aria-label="Magnified endcap and splice"></svg>
+                  <figcaption>Blue marker · Nominal focus <strong id="pcFocusLabel"></strong>. Gold rays couple directly. Purple rays couple after total internal reflection (TIR). Red rays are rejected. Drawing scales vary.</figcaption>
+                </figure>
+                <div class="pc-budget">
+                  <div class="pc-total" aria-live="polite">Total coupling efficiency <strong id="pcTotal"></strong></div>
+                  <div id="pcLossBar" aria-hidden="true"></div>
+                  <dl id="pcLosses"></dl>
+                  <small id="pcFaceNote"></small>
+                  <small id="pcClipNote"></small>
+                </div>
+                <dl class="pc-cap-metrics">
+                  <div><dt>Required tilt</dt><dd id="pcRequired"></dd></div>
+                  <div><dt>L2 to face</dt><dd id="pcAirGap"></dd></div>
+                  <div><dt>Required Ø at face</dt><dd id="pcFootprint"></dd></div>
+                  <div><dt>Splice offset · chief ray</dt><dd id="pcOffset"></dd></div>
+                  <div><dt>Entrance clipping</dt><dd id="pcClip"></dd></div>
+                  <div><dt>Wall critical angle</dt><dd id="pcCritical"></dd></div>
+                </dl>
+              </section>
+              <section class="pc-selection" aria-label="Focus lens selection">
+                <div aria-live="polite">
+                  <p class="panel-kicker" id="pcRangeLabel">Focus lens range for full capture &middot; f&#8322;</p>
+                  <strong id="pcRange"></strong>
+                  <div id="pcStatus"></div>
+                </div>
+                <div class="pc-adjust">
+                  <div id="pcSliderPanel">
+                    <label for="pcSlide">Focus lens f&#8322; <output id="pcCurrent" for="pcSlide"></output></label>
+                    <input type="range" id="pcSlide" min="0" max="100" step="any" aria-describedby="pcLimits">
+                    <div class="pc-bounds"><span id="pcLow"></span><span id="pcHigh"></span></div>
+                  </div>
+                  <div id="pcLimits"></div>
+                </div>
+              </section>
+              <div class="result-grid pc-results">
+                <div class="result-tile pc-efficiency"><span id="pcEfficiencyLabel">Coupling efficiency</span><strong id="pcEfficiency"></strong><small id="pcEfficiencyNote">Geometric estimate · Uniform core and NA fill</small></div>
+                <div class="result-tile"><span>Collimated beam &Oslash;</span><strong id="pcBeam"></strong><small id="pcAngle"></small></div>
+                <div class="result-tile"><span>Beam &Oslash; at L2</span><strong id="pcAtL2"></strong><small id="pcSeparation"></small></div>
+                <div class="result-tile"><span id="pcSpotLabel">Pump image &Oslash;</span><strong id="pcSpot"></strong><small id="pcSizeCheck"></small></div>
+                <div class="result-tile"><span id="pcNALabel">Max launch NA</span><strong id="pcFocusNA"></strong><small id="pcNACheck"></small></div>
+              </div>
+            </div>
+            <section class="pc-formulas" aria-labelledby="pcFormulaTitle">
+              <h3 id="pcFormulaTitle">Pump coupling formulas</h3>
+              <p>These equations describe the ideal relay in air. The model converts spacing L (cm) and fiber diameters (µm) to mm. With an endcap, the trace below replaces the air image test.</p>
+              <div class="pc-equations">
+                <div>
+                  <h4>Collimation &amp; spacing</h4>
+                  <div class="formula-lines math-display-lines">
+                    <div class="formula-line"><span class="formula-purpose">Collimated diameter</span><span>D = 2 f₁ NA<sub>p</sub></span></div>
+                    <div class="formula-line"><span class="formula-purpose">Full divergence</span><span>θ =</span><span class="math-fraction"><span class="math-numerator">d</span><span class="math-denominator">f₁</span></span><span>rad</span></div>
+                    <div class="formula-line"><span class="formula-purpose">Diameter at L2</span><span>D₂ = D + θ |L − f₁|</span></div>
+                  </div>
+                  <p>d is the pump core diameter and NA<sub>p</sub> is its output NA. To avoid clipping, L1 needs a clear diameter of at least D + d and L2 needs at least D₂.</p>
+                </div>
+                <div>
+                  <h4>Focus &amp; acceptance</h4>
+                  <div class="formula-lines math-display-lines">
+                    <div class="formula-line"><span class="formula-purpose">Pump image</span><span>d<sub>img</sub> = d</span><span class="math-fraction"><span class="math-numerator">f₂</span><span class="math-denominator">f₁</span></span></div>
+                    <div class="formula-line"><span class="formula-purpose">Max launch NA</span><span>NA<sub>max</sub> =</span><span class="math-fraction"><span class="math-numerator">D + θ |L − f₁ − f₂|</span><span class="math-denominator">2 f₂</span></span></div>
+                    <div class="formula-line"><span class="formula-purpose">Full capture</span><span>d<sub>img</sub> ≤ d<sub>clad</sub> &nbsp;and&nbsp; NA<sub>max</sub> ≤ NA<sub>clad</sub></span></div>
+                  </div>
+                  <p>Image size sets the upper bound f₂ ≤ f₁ d<sub>clad</sub> / d. For a regular octagon, d<sub>clad</sub> is the distance between opposite flats. The polish plane crosses the centers of two flats.</p>
+                </div>
+              </div>
+              <div id="pcCapNotes">
+                <h4>Angled endcap</h4>
+                <p>For polish α, the required tilt is asin(n sin α) − α. Positive tilt increases incidence i = α + tilt. The air axis crosses the face center. With r = asin(sin i / n), the straight path gives a chief ray offset t tan(r − α) for axial length t. The displayed offset includes any wall reflections.</p>
+                <p>Focus depth z runs along the endcap axis from the entrance center (0) to the splice (t). For silica index n at the pump wavelength, set s = z / [n cos(r − α)]. The L2 rear principal plane to face distance is f₂ − s [1 + (cos i / cos r)²] / 2, midway between the two paraxial focus settings. Changing z moves the endcap relative to L2. The glass length and lens spacing stay fixed.</p>
+                <p>The 3D trace samples 65,536 rays across the pump core and output NA. Entrance clipping is the fraction of launched rays that clear both lenses but miss the polished face. Only rays entering the glass can reflect off the sidewall.</p>
+                <h4>Sidewall reflection and coupling</h4>
+                <p>For a smooth cylindrical wall, TIR occurs when n sin θ &gt; n<sub>out</sub>. Measure θ from the local wall normal m. The outside index defaults to 1 for air. For each bounce the unit direction changes to d′ = d − 2(d · m)m. TIR is lossless here. Below the threshold the ray counts as wall escape, neglecting partial reflection.</p>
+                <p>At the splice each ray must land inside the inner cladding and satisfy n sin β ≤ NA<sub>clad</sub>, where β is the angle to the fiber axis. The f₂ range screens marginal rays with these same geometric checks.</p>
+                <p>For a bare air–silica face, each ray has unpolarized Fresnel reflectance R = (|r<sub>s</sub>|² + |r<sub>p</sub>|²) / 2 and transmission T = 1 − R. Entering a face transmission replaces this calculation. Face loss in the budget is Σ(1 − T) / N over rays hitting the face, with N the total number launched.</p>
+                <p>η = η<sub>direct</sub> + η<sub>TIR</sub> = Σ T<sub>accepted</sub> / N. A ray contributes only once, regardless of bounce count. Lens absorption, wall scattering, splice loss and diffraction are excluded.</p>
+              </div>
+              <div class="pc-power-heading">
+                <h4>Brightness &amp; coupled power</h4>
+                <label class="pc-field">Pump power P (W)
+                  <input id="pcPower" class="text-input" type="number" min="0" step="any" placeholder="Optional" aria-describedby="pcPowerHelp">
+                </label>
+              </div>
+              <p id="pcPowerHelp"></p>
+              <div class="pc-power-results" aria-live="polite">
+                <div>
+                  <h4>Pump brightness</h4>
+                  <div class="math-formula">B = <span class="math-fraction"><span class="math-numerator">4P</span><span class="math-denominator">π² d² NA<sub>p</sub>²</span></span></div>
+                  <div><output id="pcBrightness"></output> MW/(cm²·sr)</div>
+                </div>
+                <div>
+                  <h4>Coupled power</h4>
+                  <div class="math-formula"><span>η =</span><span class="math-fraction"><span class="math-numerator">P<sub>accepted</sub></span><span class="math-denominator">P</span></span><span>&nbsp; P<sub>c</sub> = η P</span></div>
+                  <div><output id="pcCoupled"></output> W</div>
+                </div>
+                <div>
+                  <h4>Mean coupled irradiance</h4>
+                  <div class="math-formula">I = <span class="math-fraction"><span class="math-numerator">P<sub>c</sub></span><span class="math-denominator" id="pcAreaFormula"></span></span></div>
+                  <div><output id="pcIrradiance"></output> kW/cm²</div>
+                </div>
+              </div>
+              <p>The model assumes uniform core and angular fill with ideal thin lenses. <span id="pcAreaNote"></span></p>
+            </section>
+          </article>
           <article class="calc-panel" id="calc-vnumber">
             <div class="calc-heading">
               <div>
@@ -1687,6 +1864,6 @@
     </main>
 
     <script src="lp-cutoffs.js?v=v-number-1"></script>
-    <script src="app.js?v=v-number-1"></script>
+    <script src="app.js?v=pump-depth-2"></script>
   </body>
 </html>

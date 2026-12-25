@@ -1625,6 +1625,735 @@ function updateAmplength() {
   setText("ampTargetEnergy", formatEnergyAuto(targetEnergyJ));
 }
 
+// d_clad is the distance between opposite flats for a regular octagon.
+// The polish plane passes through the midpoints of two opposite flats.
+function inPumpCladding(p, x, y) {
+  const a = p.clad / 2000;
+  if (!p.octagonal) return Math.hypot(x, y) <= a;
+  return Math.abs(x) <= a && Math.abs(y) <= a && Math.abs(x) + Math.abs(y) <= Math.SQRT2 * a;
+}
+
+// Area in the square of the input unit. Between the incircle and circumcircle,
+// the eight circular segments outside the flats do not overlap.
+function pumpOverlapArea(p, image = Infinity) {
+  const a = p.clad / 2, r = image / 2;
+  if (!p.octagonal || r <= a) return Math.PI * Math.min(a, r) ** 2;
+  if (r >= a / Math.cos(Math.PI / 8)) return 8 * a ** 2 * Math.tan(Math.PI / 8);
+  return Math.PI * r ** 2 - 8 * (r ** 2 * Math.acos(a / r) - a * Math.sqrt(r ** 2 - a ** 2));
+}
+
+// Uniform circular near field and NA disk. At source radius r, write w = f₁·u
+// for the input ray slope u scaled to mm. The two apertures and receiving NA
+// cut disks out of the same w plane, so integrate their common area only once.
+function pumpEfficiency(p, spot, passesAllAngles) {
+  const { core, na, f1, f2, spacing, a1, a2, clad, accept } = p;
+  const imageArea = Math.PI * (spot / 2) ** 2;
+  if (passesAllAngles) return pumpOverlapArea(p, spot) / imageArea;
+  const fraction = Math.min(1, clad / spot / (p.octagonal ? Math.cos(Math.PI / 8) : 1));
+  const radius = f1 * na;
+  const stop1 = a1 / 2, stop2 = a2 / 2, stopNA = f2 * accept;
+  const steps = 128;
+  let sum = 0, previousArea = 0;
+  for (let i = 0; i < steps; i++) {
+    // The relay stops are rotationally symmetric. Weight each image annulus
+    // by the part inside the receiving cladding.
+    const area = pumpOverlapArea(p, spot * fraction * (i + 1) / steps);
+    const weight = (area - previousArea) / imageArea;
+    previousArea = area;
+    const t = (i + 0.5) / steps;
+    const r = core / 2000 * fraction * t;
+    const c2 = (spacing - f1) * r / f1;
+    const cNA = (spacing - f1 - f2) * r / f1;
+    const lo = Math.max(-radius, -r - stop1, c2 - stop2, cNA - stopNA);
+    const hi = Math.min(radius, -r + stop1, c2 + stop2, cNA + stopNA);
+    if (hi <= lo) continue;
+    // Integrate vertical chords with cosine spacing to resolve the disk edges.
+    for (let j = 0; j < steps; j++) {
+      const theta = Math.PI * (j + 0.5) / steps;
+      const x = (hi + lo - (hi - lo) * Math.cos(theta)) / 2;
+      const h2 = Math.min(radius ** 2 - x ** 2, stop1 ** 2 - (x + r) ** 2,
+        stop2 ** 2 - (x - c2) ** 2, stopNA ** 2 - (x - cNA) ** 2);
+      sum += weight * (hi - lo) * Math.sin(theta) * Math.sqrt(Math.max(0, h2));
+    }
+  }
+  return Math.min(previousArea / imageArea, sum / (steps * radius ** 2));
+}
+
+// Lengths in mm, angles in radians. The air chief ray goes through the center
+// of the polished face. The fiber axis is z, the face is z = x tan(alpha).
+function pumpCapGeometry(p) {
+  const { length, diameter, polish, tilt, transmission, wallIndex = 1, depth = 0 } = p.cap;
+  if (!(length > 0 && diameter > 0 && polish >= 0 && polish < 90)
+      || !(depth >= 0 && depth <= length)
+      || !(wallIndex >= 1 && Number.isFinite(wallIndex))
+      || (transmission != null && !(transmission >= 0 && transmission <= 100))) return null;
+  if (!(p.wave >= 210 && p.wave <= 3710)) return null;
+  const n = fusedSilicaIndex(p.wave / 1000);
+  const a = degToRad(polish);
+  const radius = diameter / 2000;
+  if (n * Math.sin(a) >= 1 || length <= radius * Math.tan(a)) return null;
+  const required = Math.asin(n * Math.sin(a)) - a;
+  const applied = tilt == null ? required : degToRad(tilt);
+  const i = a + applied;
+  if (!(Math.abs(i) < Math.PI / 2 && Math.abs(applied) < Math.PI / 2)) return null;
+  const refracted = Math.asin(Math.sin(i) / n);
+  const beta = tilt == null ? 0 : refracted - a;
+  if (Math.abs(beta) >= Math.PI / 2) return null;
+  // Coddington vergences of a plane interface. Use the midpoint of the
+  // sagittal and tangential air settings, not a claim of diffraction focus.
+  // Moving the focus changes the air gap, not the glass path to the splice.
+  const sagittal = depth / (n * Math.cos(beta));
+  const tangential = sagittal * (Math.cos(i) / Math.cos(refracted)) ** 2;
+  const advance = (sagittal + tangential) / 2;
+  const minF = advance + radius * Math.abs(Math.sin(i)) / Math.cos(a);
+  return { n, wallIndex, length, depth, radius, a, applied, required, advance, minF,
+    ca: Math.cos(a), sa: Math.sin(a), ci: Math.cos(i), si: Math.sin(i),
+    transmission: transmission == null ? null : transmission / 100 };
+}
+
+// In a circular cylinder, specular reflection preserves dz, the incidence
+// angle and the chord length. Rotate whole chords to handle repeated TIR.
+function propagatePumpCap(ray, g, fy, dx, dy, dz, record) {
+  const R = g.radius, path = (g.length - ray.fz) / dz;
+  const x = ray.fx + path * dx, y = fy + path * dy;
+  const transverse2 = dx*dx + dy*dy;
+  ray.na = g.n * Math.sqrt(transverse2);
+  ray.bounces = 0;
+  if (x*x + y*y <= R*R || !transverse2) {
+    ray.sx = x;
+    ray.sy = y;
+    return;
+  }
+
+  // First forward intersection with x² + y² = R², starting inside the face.
+  const b = ray.fx * dx + fy * dy;
+  const c = Math.max(0, R*R - ray.fx**2 - fy*fy);
+  const root = Math.sqrt(b*b + transverse2*c);
+  const first = b > 0 ? c / (root + b) : (root - b) / transverse2;
+  const hx = ray.fx + first * dx, hy = fy + first * dy;
+  const nx = hx / R, ny = hy / R;
+  const cosI = root / R;
+  if (record) ray.hits = [[hx, ray.fz + first * dz]];
+  if (cosI <= 0 || g.n**2 * (1 - cosI**2) <= g.wallIndex**2) {
+    ray.stop = "wall";
+    return;
+  }
+  const vx = dx - 2*cosI*nx, vy = dy - 2*cosI*ny;
+  const chord = 2 * R * cosI / transverse2;
+  const rest = path - first;
+  const extra = Math.max(0, Math.ceil(rest / chord) - 1);
+  ray.bounces = 1 + extra;
+  const last = rest - extra * chord;
+  ray.sx = hx + last * vx;
+  ray.sy = hy + last * vy;
+  if (!extra) return;
+  const turn = Math.atan2(chord * (nx*vy - ny*vx), R - chord*cosI);
+  const angle = extra * turn, co = Math.cos(angle), si = Math.sin(angle);
+  const sx = ray.sx;
+  ray.sx = co * sx - si * ray.sy;
+  ray.sy = si * sx + co * ray.sy;
+  // Only the axial drawings need the vertices. Limit SVG detail, not the trace.
+  if (record) {
+    for (let j = 1; j <= Math.min(extra, 256); j++) {
+      ray.hits.push([hx*Math.cos(j*turn) - hy*Math.sin(j*turn), ray.fz + (first + j*chord)*dz]);
+    }
+  }
+}
+
+// Trace from the pump face through both thin lenses. x and y are transverse
+// coordinates perpendicular to the air axis until the first refracting surface.
+function tracePumpRay(p, g, f, x, y, u, v, record = false) {
+  const x1 = x + p.f1 * u, y1 = y + p.f1 * v;
+  const x2 = x1 - p.spacing * x / p.f1, y2 = y1 - p.spacing * y / p.f1;
+  const ray = { x, x1, x2 };
+  if (x1*x1 + y1*y1 > (p.a1 / 2) ** 2 * (1 + 1e-12)) return { ...ray, stop: "L1" };
+  if (x2*x2 + y2*y2 > (p.a2 / 2) ** 2 * (1 + 1e-12)) return { ...ray, stop: "L2" };
+  const ux = -x / p.f1 - x2 / f, uy = -y / p.f1 - y2 / f;
+  const gap = f - g.advance;
+  const normal = g.ci - ux * g.si;
+  if (normal <= 0) return { ...ray, stop: "face" };
+  const h = (x2 + gap * ux) / normal;
+  ray.fx = h * g.ca;
+  ray.fz = h * g.sa;
+  const fy = y2 + (gap + h * g.si) * uy;
+  ray.rad = Math.hypot(ray.fx, fy);
+  if (ray.rad > g.radius) return { ...ray, stop: "face" };
+
+  // Snell's law preserves both tangential components of n times the unit direction.
+  const norm = Math.sqrt(1 + ux*ux + uy*uy);
+  const tx = (g.si + ux * g.ci) / (g.n * norm), ty = uy / (g.n * norm);
+  const tn = Math.sqrt(1 - tx*tx - ty*ty);
+  const dx = tx * g.ca - tn * g.sa, dz = tx * g.sa + tn * g.ca;
+  const ci = normal / norm;
+  const rs = (ci - g.n * tn) / (ci + g.n * tn);
+  const rp = (g.n * ci - tn) / (g.n * ci + tn);
+  ray.T = g.transmission ?? (1 - (rs*rs + rp*rp) / 2);
+  if (dz <= 0) return { ...ray, stop: "wall" };
+  propagatePumpCap(ray, g, fy, dx, ty, dz, record);
+  if (ray.stop) return ray;
+  if (!inPumpCladding(p, ray.sx, ray.sy)) ray.stop = "clad";
+  else if (ray.na > p.accept) ray.stop = "na";
+  return ray;
+}
+
+// A deterministic Halton sequence fills the near-field and angular disks
+// independently. Reuse the same samples as the focal length slider moves.
+let pumpDiskSamples;
+function pumpSamples() {
+  if (pumpDiskSamples) return pumpDiskSamples;
+  function radical(i, base) {
+    let result = 0;
+    for (let scale = 1 / base; i; scale /= base) {
+      result += (i % base) * scale;
+      i = Math.floor(i / base);
+    }
+    return result;
+  }
+  pumpDiskSamples = new Float64Array(65536 * 4);
+  for (let k = 0; k < pumpDiskSamples.length; k += 4) {
+    const i = 1 + k / 4;
+    const r = Math.sqrt(radical(i, 2)), phi = 2 * Math.PI * radical(i, 3);
+    const s = Math.sqrt(radical(i, 5)), psi = 2 * Math.PI * radical(i, 7);
+    pumpDiskSamples[k] = r * Math.cos(phi);
+    pumpDiskSamples[k+1] = r * Math.sin(phi);
+    pumpDiskSamples[k+2] = s * Math.cos(psi);
+    pumpDiskSamples[k+3] = s * Math.sin(psi);
+  }
+  return pumpDiskSamples;
+}
+
+function tracePumpCap(p, g) {
+  const losses = { lenses: 0, face: 0, reflection: 0, wall: 0, clad: 0, na: 0 };
+  const samples = pumpSamples();
+  const count = samples.length / 4;
+  const radius = p.core / 2000;
+  let direct = 0, reflected = 0, geometric = 0, maxRadius = 0, maxNA = 0, passed = 0;
+  const spots = [];
+  for (let k = 0; k < samples.length; k += 4) {
+    const ray = tracePumpRay(p, g, p.f2, radius * samples[k], radius * samples[k+1],
+      p.na * samples[k+2], p.na * samples[k+3]);
+    if (ray.stop === "L1" || ray.stop === "L2") { losses.lenses++; continue; }
+    maxRadius = Math.max(maxRadius, ray.rad ?? 0);
+    if (ray.stop === "face") { losses.face++; continue; }
+    losses.reflection += 1 - ray.T;
+    if (ray.stop) losses[ray.stop] += ray.T;
+    else {
+      geometric++;
+      if (ray.bounces) reflected += ray.T;
+      else direct += ray.T;
+    }
+    if (ray.stop === "wall") continue;
+    passed++;
+    maxNA = Math.max(maxNA, ray.na);
+    if (spots.length < 480) spots.push(ray);
+  }
+  // Interior samples estimate power but miss the true edge of the footprint.
+  // Include the extrema in the polish plane when sizing the clear aperture.
+  for (const x of [-radius, radius]) {
+    for (const u of [-p.na, p.na]) {
+      const edge = tracePumpRay(p, g, p.f2, x, 0, u, 0);
+      maxRadius = Math.max(maxRadius, edge.rad ?? 0);
+    }
+  }
+  for (const key in losses) losses[key] /= count;
+  const incident = 1 - losses.lenses - losses.face;
+  const faceLoss = incident > 0 ? losses.reflection / incident : null;
+  const chief = tracePumpRay(p, g, p.f2, 0, 0, 0, 0);
+  return { losses, faceLoss, direct: direct / count, reflected: reflected / count, efficiency: (direct + reflected) / count,
+    chief, geometric: geometric / count, footprint: maxRadius * 2000,
+    maxNA: passed ? maxNA : null, spots, gap: p.f2 - g.advance };
+}
+
+// Screen candidate focal lengths with on-axis and marginal rays in 3D.
+// This range concerns geometric acceptance, before surface reflection.
+function pumpCapRange(p, g, relay) {
+  if (!relay.lens1OK || !relay.lens2OK) return null;
+  const disk = [[0, 0]];
+  for (let i = 0; i < 16; i++) {
+    const a = i * Math.PI / 8;
+    disk.push([Math.cos(a), Math.sin(a)]);
+  }
+  function fits(f) {
+    for (const [x, y] of disk) {
+      for (const [u, v] of disk) {
+        if (tracePumpRay(p, g, f, x*p.core/2000, y*p.core/2000, u*p.na, v*p.na).stop) return false;
+      }
+    }
+    return true;
+  }
+  function refine(pass, fail) {
+    for (let i = 0; i < 18; i++) {
+      const mid = (pass + fail) / 2;
+      if (fits(mid)) pass = mid;
+      else fail = mid;
+    }
+    return pass;
+  }
+  const low = g.minF * (1 + 1e-9);
+  const high = 2 * relay.sizeMax;
+  if (low >= high) return null;
+  let previous = low, minF;
+  for (let i = 0; i <= 256; i++) {
+    const f = low * (high / low) ** (i / 256);
+    if (fits(f)) {
+      if (minF === undefined) minF = refine(f, previous);
+    } else if (minF !== undefined) {
+      return { minF, maxF: refine(previous, f) };
+    }
+    previous = f;
+  }
+  return null;
+}
+
+function pumpCoupling(p) {
+  const { core, na, f1, f2, a1, a2, clad, accept, wave, spacing } = p;
+  const positive = x => Number.isFinite(x) && x > 0;
+  if (![core, na, f1, a1, a2, clad, accept, wave, spacing].every(positive)
+      || na > 1 || accept > 1 || (f2 !== null && !positive(f2))) return null;
+
+  const fits = (value, limit) => value <= limit * (1 + 1e-12);
+  const beam = 2 * f1 * na;
+  const divergence = core / f1; // µm / mm gives mrad, full angle
+  const half = divergence / 2000; // Angular spread of the field centers, in radians
+  const need1 = beam + core / 1000;
+  const sizeMax = f1 * clad / core;
+  // At fixed L, the footprint at L2 is independent of the candidate focal length.
+  const offset = half * (spacing - f1);
+  const need2 = beam + 2 * Math.abs(offset);
+  // Solve beam/2 + |offset − half·f₂| ≤ accept·f₂ as two linear bounds.
+  let minF = (beam / 2 + offset) / (accept + half);
+  let naMax = Infinity;
+  if (accept > half) minF = Math.max(minF, (beam / 2 - offset) / (accept - half));
+  else if (accept < half) naMax = (offset - beam / 2) / (half - accept);
+  else if (!fits(beam / 2, offset)) naMax = 0;
+  const maxF = Math.min(sizeMax, naMax);
+  if (![beam, divergence, need1, need2, sizeMax].every(positive) || !Number.isFinite(minF)) return null;
+  const lens1OK = fits(need1, a1);
+  const lens2OK = fits(need2, a2);
+  const naPossible = minF > 0 && fits(minF, naMax);
+  const feasible = lens1OK && lens2OK && naPossible && fits(minF, maxF);
+  const range = { beam, divergence, need1, need2, minF, sizeMax, maxF, naMax,
+    lens1OK, lens2OK, naPossible, feasible };
+  if (p.cap) {
+    range.cap = pumpCapGeometry(p);
+    if (!range.cap) return null;
+    range.capRange = pumpCapRange(p, range.cap, range);
+  }
+  if (f2 === null) return range;
+
+  const mag = f2 / f1;
+  const spot = core * mag;
+  const focusNA = (beam / 2 + half * Math.abs(spacing - (f1 + f2))) / f2;
+  if (![mag, spot, focusNA].every(positive)) return null;
+  const sizeOK = fits(f2, sizeMax);
+  const naOK = fits(focusNA, accept);
+  if (range.cap) {
+    const result = { ...range, mag, spot, focusNA, sizeOK, naOK };
+    if (f2 <= range.cap.minF) return { ...result, tooClose: true };
+    const trace = tracePumpCap(p, range.cap);
+    return { ...result, trace, efficiency: trace.efficiency };
+  }
+  const efficiency = pumpEfficiency(p, spot, lens1OK && lens2OK && naOK);
+  return { ...range, mag, spot, focusNA, sizeOK, naOK, efficiency };
+}
+
+function pumpPowerMetrics(power, p, relay) {
+  const { core, na } = p;
+  if (!Number.isFinite(power) || power < 0 || !(core > 0 && na > 0 && na <= 1)) return {};
+  const radiusCm = core / 20000;
+  const brightness = power / (Math.PI * radiusCm * na) ** 2 / 1e6;
+  if (relay?.efficiency === undefined) return { brightness };
+
+  const coupled = power * relay.efficiency;
+  // An angled endcap can produce a decentered, noncircular spot. Use the full cladding area there.
+  const areaCm2 = pumpOverlapArea(p, relay.cap ? Infinity : relay.spot) / 1e8;
+  const irradiance = coupled / areaCm2 / 1000;
+  return { brightness, coupled, irradiance };
+}
+
+function pumpPercent(value) {
+  if (value === 0 || value >= 1 - 1e-12) return value === 0 ? "0%" : "100%";
+  return value < 0.0005 ? "<0.1%" : value >= 0.9995 ? ">99.9%" : (100 * value).toFixed(1) + "%";
+}
+
+// Both diagrams use the same meridional paths and actual sidewall vertices.
+function pumpSection(p, r) {
+  const g = r.cap, rays = [];
+  for (const edge of [-1, -0.5, 0, 0.5, 1]) {
+    for (let j = -5; j <= 5; j++) {
+      const ray = tracePumpRay(p, g, p.f2, edge * p.core / 2000, 0, p.na * j / 5, 0, true);
+      if (ray.fx !== undefined) {
+        const angle = g.applied + Math.atan(-ray.x / p.f1 - ray.x2 / p.f2);
+        ray.slope = Math.tan(angle);
+      }
+      rays.push(ray);
+    }
+  }
+  return rays;
+}
+
+function pumpRayColor(ray) {
+  return ray.stop ? "#c54334" : ray.bounces ? "#7142ce" : "#bf7700";
+}
+
+function drawPumpZoom(p, r, rays) {
+  const g = r.cap, svg = document.querySelector("#pcZoom");
+  const center = 103, face = 169, joint = 475;
+  const focusX = face + (joint - face) * g.depth / g.length;
+  const half = 64 * g.radius / Math.max(g.radius, p.clad / 2000);
+  const scale = half / g.radius;
+  const clad = p.clad / 2000 * scale;
+  // Keep the actual polish angle visible while magnifying transverse distances.
+  const tilt = half * Math.tan(g.a);
+  const entryX = x => face + tilt * x / g.radius;
+  const y = x => center + x * scale;
+  const lines = [], hits = [];
+  for (const ray of rays) {
+    if (ray.fx === undefined) continue;
+    const x0 = entryX(ray.fx);
+    const start = ray.fx - (ray.fz + g.length / 2) * ray.slope;
+    let points = `12,${y(start)} ${x0},${y(ray.fx)}`;
+    for (const [x, z] of ray.hits ?? []) {
+      const bevel = x * Math.tan(g.a);
+      const x1 = entryX(x) + (joint - entryX(x)) * (z - bevel) / (g.length - bevel);
+      points += ` ${x1},${y(x)}`;
+      hits.push(`<circle cx="${x1}" cy="${y(x)}" r="2.3" fill="${pumpRayColor(ray)}"/>`);
+    }
+    if (ray.sx !== undefined) points += ` ${joint},${y(ray.sx)}`;
+    lines.push(`<polyline points="${points}" stroke="${pumpRayColor(ray)}" stroke-opacity="${ray.stop ? 0.54 : 0.86}"/>`);
+  }
+  svg.innerHTML = `
+    <defs><clipPath id="pcZoomBounds"><rect x="10" y="32" width="595" height="142"/></clipPath></defs>
+    <path d="M${face-tilt} ${center-half} H${joint} V${center+half} H${face+tilt} Z" fill="#ddf3fc" stroke="#33819c" stroke-width="1.6"/>
+    <rect x="${joint}" y="${center-clad}" width="142" height="${2*clad}" fill="#b4ece4" stroke="#087f8c" stroke-width="1.6"/>
+    <path d="M10 ${center} H617" stroke="#6d8188" stroke-dasharray="6 5"/>
+    <g clip-path="url(#pcZoomBounds)" fill="none" stroke-width="1.5">${lines.join("")}${hits.join("")}</g>
+    <path d="M${face-tilt} ${center-half} L${face+tilt} ${center+half}" stroke="#05759c" stroke-width="2.4"/>
+    <path d="M${joint} 30 V176" stroke="#05616b" stroke-dasharray="4 3"/>
+    <g transform="translate(${focusX} 0)">
+      <path d="M0 35 V171" stroke="#135bd3" stroke-width="1.8" stroke-dasharray="4 4"/>
+      <path d="M-6 27 H6 L0 37 Z M-6 179 H6 L0 169 Z" fill="#135bd3"/>
+    </g>
+    <g fill="#284558" text-anchor="middle" font-weight="700" font-size="15">
+      <text x="51" y="20">Air</text>
+      <text x="${face}" y="20">${fmt(p.cap.polish, 4)}° polish</text>
+      <text x="320" y="20">Fused silica</text>
+      <text x="${joint}" y="20">Splice</text>
+      <text x="571" y="20">Cladding</text>
+      <text x="91" y="197">Tilt ${fmt(radToDeg(g.applied), 4)}°</text>
+      <text x="320" y="197">${fmt(g.length, 5)} mm</text>
+      <text x="543" y="197">${fmt(p.clad, 5)} µm ${p.octagonal ? "flats" : "Ø"}</text>
+    </g>`;
+  svg.setAttribute("aria-label", `${g.length} mm silica endcap, ${p.cap.polish} degree polish. Nominal focus depth ${g.depth} mm. ${pumpPercent(r.trace.direct)} coupled directly and ${pumpPercent(r.trace.reflected)} after total internal reflection.`);
+}
+
+function showPumpCap(p, r, rays) {
+  const { cap: g, trace: t } = r;
+  drawPumpZoom(p, r, rays);
+  setText("pcFocusLabel", g.depth === 0 ? "at the entrance" : g.depth === g.length ? "at the splice" : `${fmt(g.depth, 5)} mm from the entrance`);
+  setText("pcRequired", fmt(radToDeg(g.required), 5), "°");
+  setText("pcAirGap", fmt(t.gap, 5), " mm");
+  setText("pcFootprint", fmt(t.footprint, 4), " µm");
+  setText("pcOffset", t.chief.sx === undefined ? null : fmt(t.chief.sx*1000, 4), " µm");
+  setText("pcClip", pumpPercent(t.losses.face));
+  setText("pcCritical", g.wallIndex < g.n ? fmt(radToDeg(Math.asin(g.wallIndex / g.n)), 4) + "°" : "No TIR");
+  const faceLabel = g.transmission === null ? "Fresnel loss" : "Face loss";
+  setText("pcFaceNote", t.faceLoss === null ? "No sampled rays reach the face." :
+    `${faceLabel} is ${pumpPercent(t.faceLoss)} of the power incident on the face. All shares above refer to pump output.`);
+  setText("pcClipNote", t.losses.face
+    ? `The beam needs Ø ${fmt(t.footprint, 4)} µm at the Ø ${fmt(p.cap.diameter, 5)} µm entrance. Rays that miss the face cannot reflect inside the endcap.`
+    : t.faceLoss === null ? "" : "All sampled rays passing both lenses reach the polished face.");
+  document.querySelector("#pcFootprint").classList.toggle("pc-warn", t.footprint > p.cap.diameter);
+  setText("pcTotal", pumpPercent(t.efficiency));
+  const rows = [
+    ["Direct coupling", t.direct, "#bf7700"],
+    ["After TIR", t.reflected, "#7142ce"],
+    ["Lens apertures", t.losses.lenses, "#7893a0"],
+    ["Missed face", t.losses.face, "#d66043"],
+    [faceLabel, t.losses.reflection, "#009784"],
+    ["Wall escape", t.losses.wall, "#c54c81"],
+    ["Outside cladding", t.losses.clad, "#5284d6"],
+    ["Outside NA", t.losses.na, "#485b76"],
+  ];
+  document.querySelector("#pcLossBar").innerHTML = rows.map(([, share, color]) =>
+    `<span style="width:${100*share}%;background:${color}"></span>`).join("");
+  document.querySelector("#pcLosses").innerHTML = rows.map(([name, share, color]) =>
+    `<div><dt style="--dot:${color}">${name}</dt><dd>${pumpPercent(share)}</dd></div>`).join("");
+}
+
+function drawPumpPath(p, r, spacingLabel) {
+  const svg = document.querySelector("#pcPath");
+  const start = 68;
+  const end = 852;
+  // Reserve label space even when one segment is much shorter than the others.
+  const free = (end - start - 2 * 135 - 210) / (p.f1 + p.spacing + p.f2);
+  const l1 = start + 135 + p.f1 * free;
+  const l2 = end - 135 - p.f2 * free;
+  const mid = (l1 + l2) / 2;
+  const scale = 59 / Math.max(5, r.need1, r.need2, p.clad / 1000);
+  const core = scale * (p.core / 1000);
+  const clad = scale * (p.clad / 1000);
+  const beam = scale * r.beam;
+  const color = r.sizeOK ? "#c2790b" : "#b43c27";
+  const faceScale = 55 / Math.max(p.clad, r.spot);
+  const cladSize = `${p.octagonal ? "" : "Ø "}${fmt(p.clad, 5)} µm${p.octagonal ? " flats" : ""}`;
+  function claddingOutline(a) {
+    const b = a * Math.tan(Math.PI / 8);
+    const shape = p.octagonal
+      ? `<polygon points="${-b},${-a} ${b},${-a} ${a},${-b} ${a},${b} ${b},${a} ${-b},${a} ${-a},${b} ${-a},${-b}"/>`
+      : `<circle r="${a}"/>`;
+    return `<g transform="translate(1012 0)" fill="#e2f7f4" stroke="#087f8c" stroke-width="2.5">${shape}</g>`;
+  }
+  const label = (x, y, text) => `<text x="${x}" y="${y}">${text}</text>`;
+  function lens(x, aperture, ok) {
+    const radius = Math.min(73, aperture * scale);
+    return `<ellipse cx="${x}" cy="0" rx="11" ry="${radius}" fill="url(#pcGlass)" stroke="${ok ? "#087f8c" : "#b43c27"}" stroke-width="2"/>`;
+  }
+
+  // After L1 each source point sends a bundle with slope −y/f₁.
+  const lines = [];
+  let receiver, faceView, capOutline = "";
+  if (r.cap) {
+    const g = r.cap, t = r.trace;
+    const rays = pumpSection(p, r);
+    showPumpCap(p, r, rays);
+    const ca = Math.cos(g.applied), sa = Math.sin(g.applied);
+    const span = Math.min(90, 34 + 150 * g.length / (t.gap + g.length));
+    const face = end - span;
+    const capScale = Math.min(2 * scale, 58 / (Math.max(g.radius, p.clad / 2000) + g.length*Math.abs(sa)));
+    const point = (x, z) => `${face + span * z * ca / g.length + capScale * x * sa},${capScale * (x*ca - z*sa)}`;
+    const edge = g.radius * Math.tan(g.a);
+    const axisY = -capScale * g.length * sa;
+    const centerX = face + span * ca;
+    const focusX = face + (centerX - face) * g.depth / g.length;
+    const focusY = axisY * g.depth / g.length;
+    const height = capScale * p.clad / 2000;
+    receiver = `
+      <polygon points="${point(-g.radius,-edge)} ${point(g.radius,edge)} ${point(g.radius,g.length)} ${point(-g.radius,g.length)}" fill="#cdeaf7" stroke="#137997" stroke-width="1.6"/>
+      <path d="M${focusX} ${focusY - g.radius * capScale - 4} l-6 -10 h12 Z" fill="#135bd3"/>
+      <g transform="translate(${centerX} ${axisY}) rotate(${-radToDeg(g.applied)})">
+        <rect y="${-height-6}" width="51" height="${2*height+12}" rx="3" fill="#d2dee1"/>
+        <rect y="${-height}" width="51" height="${2*height}" fill="#087f8c"/>
+      </g>`;
+    for (const ray of rays) {
+      let points = `${start},${2*scale*ray.x} ${l1},${2*scale*ray.x1}`;
+      if (ray.stop !== "L1") points += ` ${l2},${2*scale*ray.x2}`;
+      if (ray.stop === "face" && ray.fx !== undefined) {
+        points += ` ${face},${capScale * (ray.x2 - t.gap * (ray.x/p.f1 + ray.x2/p.f2))}`;
+      } else if (ray.fx !== undefined) points += " " + point(ray.fx, ray.fz);
+      for (const [x, z] of ray.hits ?? []) points += " " + point(x, z);
+      if (ray.sx !== undefined) points += " " + point(ray.sx, g.length);
+      lines.push(`<polyline points="${points}" stroke="${pumpRayColor(ray)}" opacity="${ray.stop ? 0.28 : 0.82}"/>`);
+    }
+    const zoom = 59 / Math.max(p.clad/2000, ...t.spots.map(q => Math.hypot(q.sx, q.sy)));
+    if (g.radius * zoom <= 72) {
+      capOutline = `<circle cx="1012" r="${g.radius*zoom}" fill="none" stroke="#4959b9" stroke-width="1.6" stroke-dasharray="4 3"/>`;
+    }
+    faceView = claddingOutline(p.clad / 2000 * zoom) +
+      t.spots.map(q => `<circle cx="${1012+q.sy*zoom}" cy="${q.sx*zoom}" r="1.55" fill="${pumpRayColor(q)}"/>`).join("") + capOutline;
+  } else {
+    receiver = `<rect x="${end}" y="-${clad + 7}" width="53" height="${2*clad + 14}" rx="3" fill="#d2dee1"/>
+      <rect x="${end}" y="-${clad}" width="53" height="${2*clad}" fill="#087f8c"/>`;
+    faceView = claddingOutline(p.clad * faceScale) +
+      `<circle cx="1012" r="${r.spot * faceScale}" fill="${color}" fill-opacity=".25" stroke="${color}" stroke-width="2" stroke-dasharray="5 3"/>`;
+    for (const source of [-core, core]) {
+      const image = -source * r.mag;
+      for (const angle of [-1, -0.5, 0, 0.5, 1]) {
+        const y1 = source + beam * angle;
+        const y2 = y1 - source * (p.spacing / p.f1);
+        let points = `${start},${source} ${l1},${y1}`;
+        const hit1 = !r.lens1OK && Math.abs(y1) > p.a1 * scale;
+        const hit2 = !r.lens2OK && Math.abs(y2) > p.a2 * scale;
+        if (!hit1) points += ` ${l2},${y2}`;
+        if (!hit1 && !hit2) points += ` ${end},${image}`;
+        lines.push(`<polyline points="${points}" stroke="${hit1 || hit2 ? "#b43c27" : "#cc8516"}"/>`);
+      }
+    }
+  }
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="pcGlass">
+        <stop stop-color="#79ced8"/><stop offset=".55" stop-color="#eefafa"/><stop offset="1" stop-color="#8dd6dc"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(0 114)">
+      <path d="M14 0 H905" stroke="#89979b" stroke-dasharray="5 5"/>
+      <rect x="14" y="-${core + 7}" width="54" height="${2 * core + 14}" rx="3" fill="#d2dee1"/>
+      <rect x="14" y="-${core}" width="54" height="${2 * core}" fill="#c2790b"/>
+      ${receiver}
+      ${lens(l1, p.a1, r.lens1OK)}
+      ${lens(l2, p.a2, r.lens2OK)}
+      <g fill="none" stroke-width="1.6" stroke-opacity=".85">${lines.join("")}</g>
+      <path d="M${l2 - 19} -${scale * r.need2} v${scale * r.need2 * 2} m-5 0 h10 m-10 -${scale * r.need2 * 2} h10" stroke="#73572b" fill="none"/>
+      <path d="M924 -92 V92" stroke="#ded6c9"/>
+      ${faceView}
+    </g>
+    ${label(start, 23, "Pump fiber")}${label(l1, 23, "L1 · Collimate")}${label(mid, 23, `L = ${spacingLabel}`)}
+    ${label(l2, 23, "L2 · Focus")}${label(end, 23, r.cap ? "Endcap" : "Gain fiber")}${label(1012, 23, r.cap ? "Splice" : "End face")}
+    <g class="pc-values">
+      ${label(start, 215, `${fmt(p.wave, 5)} nm`)}${label(l1, 215, `f₁ = ${fmt(p.f1, 5)} mm`)}
+      ${label(mid, 215, `Ø ${fmt(r.need2, 5)} mm at L2`)}${label(l2, 215, `f₂ = ${fmt(p.f2, 5)} mm`)}
+      ${label(end, 215, r.cap ? `${fmt(r.cap.length, 4)} mm · ${fmt(p.cap.polish, 4)}°` : `NA ≤ ${fmt(p.accept, 4)}`)}${label(1012, 215, r.cap ? cladSize : `Ø ${fmt(r.spot, 5)} µm`)}
+    </g>`;
+  const shape = p.octagonal ? "octagon" : "circle";
+  svg.setAttribute("aria-label", `Lens spacing ${spacingLabel}. Beam diameter ${fmt(r.need2, 5)} mm at L2. Nominal air image ${fmt(r.spot, 5)} µm. Inner cladding ${shape}, ${cladSize}.`);
+  const legend = r.cap ? "Blue marker = nominal focus · Gold = direct · Purple = coupled after TIR · Red = rejected" + (capOutline ? " · Dashed blue circle = silica endcap" : "") :
+    "Ideal relay · Dashed circle = pump image" + (!r.lens1OK || !r.lens2OK ? " · Red rays stop at the clipping aperture" : "");
+  setText("pcCaption", `${legend} · Teal ${shape} = inner cladding`);
+}
+
+function showPumpRange(p, r, sliding) {
+  const { sizeMax, naMax } = r;
+  const { minF, maxF } = r.capRange ?? r;
+  const feasible = r.cap ? !!r.capRange : r.feasible;
+  setText("pcRangeLabel", r.cap ? "Full geometric capture · f₂ including TIR" : "Focus lens range for full capture · f₂");
+  const atLimit = Math.abs(maxF - minF) <= minF * 1e-12;
+  const digits = r.cap ? 4 : 7;
+  const range = atLimit ? `${fmt(minF, digits)} mm only` : `${fmt(minF, digits)} – ${fmt(maxF, digits)} mm`;
+  setText("pcRange", feasible ? range : r.cap ? "No full-capture range found" : "No f₂ captures all rays");
+  const limits = [`Image size requires ≤ ${fmt(sizeMax, 7)} mm`];
+  if (r.naPossible) {
+    limits.unshift(`NA requires ≥ ${fmt(minF, 7)} mm` + (naMax < sizeMax ? ` and ≤ ${fmt(naMax, 7)} mm` : ""));
+  }
+  setText("pcLimits", r.cap ? "Marginal-ray scan · L2 to face distance adjusts with f₂" : limits.join(" · "));
+  const warnings = [];
+  if (r.cap) {
+    const loss = r.trace?.losses;
+    if (r.tooClose) warnings.push(`Increase f₂ above ${fmt(r.cap.minF, 5)} mm to clear the endcap.`);
+    if (loss?.face) warnings.push("The entrance clips the beam.");
+    if (r.cap.transmission === 0) warnings.push("Face transmission is zero.");
+    if (loss?.wall) warnings.push("Some rays escape through the sidewall.");
+    if (loss?.clad) warnings.push("Some rays miss the cladding.");
+    if (loss?.na) warnings.push("Some rays exceed the cladding NA.");
+    if (!feasible && p.f2 === null) warnings.push("Check endcap diameter, tilt and cladding limits.");
+  } else {
+    if (!r.naPossible) warnings.push("No focal length meets the NA limit at this spacing.");
+    else if (minF > sizeMax * (1 + 1e-12)) warnings.push("The NA and image size limits do not overlap.");
+    if (feasible && r.naOK === false) warnings.push(p.f2 < minF ? "Increase f₂ to meet the NA limit." : "Decrease f₂ to meet the NA limit.");
+    if (feasible && r.sizeOK === false) warnings.push("Decrease f₂ to fit the image.");
+  }
+  if (!r.lens1OK) warnings.push("L1 clips the beam.");
+  if (!r.lens2OK) warnings.push("L2 clips the beam at this spacing.");
+  const status = document.querySelector("#pcStatus");
+  status.classList.toggle("pc-warn", warnings.length > 0);
+  status.textContent = warnings.length ? warnings.join(" ") :
+    p.f2 === null ? "Enter f₂ to see the ray path and efficiency." :
+    r.cap ? "All sampled rays meet the geometric limits." : "Image, NA and both apertures fit.";
+
+  if (p.f2 === null) return;
+  setText("pcCurrent", fmt(p.f2, 7), " mm");
+  if (sliding) return;
+  const slide = document.querySelector("#pcSlide");
+  const low = Math.min(p.f2, minF > 0 ? minF / 2 : sizeMax / 2, sizeMax / 2);
+  const high = Math.max(p.f2, 1.5 * minF, 1.5 * sizeMax, r.cap ? 1.5 * r.cap.minF : 0);
+  slide.min = low;
+  slide.max = high;
+  slide.value = p.f2;
+  const pct = f => 100 * (f - low) / (high - low);
+  slide.style.background = feasible
+    ? `linear-gradient(to right, var(--line) ${pct(minF)}%, var(--teal) ${pct(minF)}% ${pct(maxF)}%, var(--line) ${pct(maxF)}%)`
+    : "var(--line)";
+  setText("pcLow", fmt(low, 5), " mm");
+  setText("pcHigh", fmt(high, 5), " mm");
+}
+
+function updatePumpCoupling(sliding = false) {
+  const focus = document.querySelector("#pcF2");
+  const spacingCm = numberValue("pcSpacing");
+  const p = {
+    core: numberValue("pcCore"), na: numberValue("pcNA"), wave: numberValue("pcWave"),
+    f1: numberValue("pcF1"), f2: focus.value || focus.validity.badInput ? focus.valueAsNumber : null,
+    spacing: spacingCm * 10, // The ray model uses mm.
+    a1: numberValue("pcA1"), a2: numberValue("pcA2"),
+    clad: numberValue("pcClad"), accept: numberValue("pcAccept"),
+    octagonal: document.querySelector("#pcOctagonal").checked,
+  };
+  const enabled = document.querySelector("#pcCapEnabled").checked;
+  const auto = document.querySelector("#pcAutoTilt").checked;
+  const tilt = document.querySelector("#pcTilt");
+  const transmission = document.querySelector("#pcTransmission");
+  document.querySelector("#pcCapFields").hidden = !enabled;
+  document.querySelector("#pcAutoLabel").hidden = !enabled;
+  document.querySelector("#pcCapNotes").hidden = !enabled;
+  tilt.readOnly = auto;
+  if (enabled) {
+    const depth = document.querySelector("#pcDepth");
+    const slide = document.querySelector("#pcDepthSlide");
+    const length = numberValue("pcLength");
+    if (length > 0 && length !== Number(depth.max)) {
+      if (depth.valueAsNumber === Number(depth.max) || depth.valueAsNumber > length) depth.value = length;
+      depth.max = slide.max = length;
+    }
+    slide.value = depth.value;
+    setText("pcAtSplice", `Splice · ${fmt(length, 5)} mm`);
+    document.querySelector("#pcAtFace").setAttribute("aria-pressed", depth.valueAsNumber === 0);
+    document.querySelector("#pcAtSplice").setAttribute("aria-pressed", depth.valueAsNumber === length);
+    p.cap = {
+      length, depth: depth.valueAsNumber, diameter: numberValue("pcDiameter"),
+      wallIndex: numberValue("pcWallIndex"),
+      polish: document.querySelector("#pcPolish").valueAsNumber,
+      tilt: auto ? null : tilt.valueAsNumber,
+      transmission: transmission.value || transmission.validity.badInput ? transmission.valueAsNumber : null,
+    };
+  }
+  const r = pumpCoupling(p);
+  if (auto) tilt.value = r?.cap ? Number(radToDeg(r.cap.required).toFixed(4)) : "";
+  setText("pcIndex", r?.cap ? `Silica n = ${fmt(r.cap.n, 6)}` : "");
+  setText("pcCladLabel", p.octagonal ? "Flat to flat (µm)" : "Inner clad Ø (µm)");
+  document.querySelector("#pcAreaFormula").innerHTML = !enabled ? "A<sub>overlap</sub>" :
+    p.octagonal ? "2 tan(π/8) d<sub>clad</sub>²" : "π d<sub>clad</sub>² / 4";
+  setText("pcAreaNote", enabled ? "Mean coupled irradiance uses the full inner cladding area at the splice." :
+    "Mean coupled irradiance uses the overlap of the ideal image and the inner cladding.");
+  const power = document.querySelector("#pcPower");
+  const metrics = pumpPowerMetrics(power.valueAsNumber, p, r);
+  setText("pcBrightness", fmt(metrics.brightness, 5));
+  setText("pcCoupled", fmt(metrics.coupled, 5));
+  setText("pcIrradiance", fmt(metrics.irradiance, 5));
+  setText("pcPowerHelp", !power.validity.valid ? "Enter a nonnegative power in watts." :
+    metrics.brightness !== undefined && metrics.coupled === undefined ? "Complete the lens inputs to calculate coupled power." :
+    "Use the optical power at the pump fiber output, before L1.");
+  document.querySelector("#pcError").hidden = !!r;
+  document.querySelector("#pcOutput").hidden = !r;
+  if (!r) {
+    setText("pcError", !(p.spacing > 0) ? "Enter a lens spacing greater than zero in cm." :
+      enabled && !(p.wave >= 210 && p.wave <= 3710) ? "Use 210–3710 nm for the silica dispersion model." :
+      enabled && !(p.cap.wallIndex >= 1) ? "Enter the refractive index outside the sidewall (1 for air or higher)." :
+      enabled && p.cap.length > 0 && !(p.cap.depth >= 0 && p.cap.depth <= p.cap.length) ? `Enter a focus depth between 0 and ${p.cap.length} mm.` :
+      enabled && !pumpCapGeometry(p) ? "Check endcap dimensions, tilt and transmission (0–100%). The bevel must fit the endcap and n sin α must be below 1." :
+      "Use positive values and NAs up to 1 in air. Leave f₂ blank to calculate the range alone.");
+    return;
+  }
+  showPumpRange(p, r, sliding);
+  document.querySelector("#pcDetail").hidden = !r.trace;
+  document.querySelector("#pcSliderPanel").hidden = p.f2 === null;
+  document.querySelectorAll(".pc-diagram, .pc-results").forEach((item) => {
+    item.hidden = p.f2 === null || !!r.tooClose;
+  });
+  if (p.f2 === null || r.tooClose) return;
+  setText("pcEfficiencyLabel", enabled ? "Geometric coupling" : "Coupling efficiency");
+  setText("pcEfficiencyNote", enabled ? "Before face transmission losses" : "Geometric estimate · Uniform core and NA fill");
+  setText("pcEfficiency", pumpPercent(enabled ? r.trace.geometric : r.efficiency));
+  setText("pcBeam", fmt(r.beam, 5), " mm");
+  setText("pcAngle", fmt(r.divergence, 5), " mrad full angle");
+  setText("pcSpot", fmt(r.spot, 5), " µm");
+  setText("pcSpotLabel", enabled ? "Nominal air image Ø" : "Pump image Ø");
+  setText("pcNALabel", enabled ? "Max NA at splice" : "Max launch NA");
+  const launch = enabled ? r.trace.maxNA : r.focusNA;
+  setText("pcFocusNA", launch > 1 ? "> 1" : fmt(launch, 5));
+  const spacingLabel = `${fmt(spacingCm, 5)} cm`;
+  setText("pcSeparation", `Fixed spacing ${spacingLabel}`);
+  function check(id, ok, message) {
+    setText(id, message);
+    document.querySelector("#" + id).classList.toggle("pc-warn", !ok);
+  }
+  check("pcAtL2", r.lens2OK, `${fmt(r.need2, 5)} mm`);
+  check("pcSizeCheck", enabled || r.sizeOK, enabled ? `${fmt(r.mag, 5)}× · Before refraction` :
+    `${fmt(r.mag, 5)}× · ${r.sizeOK ? "Fits" : "Exceeds"} ${p.clad} µm cladding`);
+  check("pcNACheck", launch != null && launch <= p.accept, launch == null ? "No direct rays" :
+    `${launch <= p.accept ? "Within" : "Exceeds"} NA ${p.accept}`);
+  drawPumpPath(p, r, spacingLabel);
+}
+
 function updateCalculators() {
   updateVNumber();
   updatePer();
@@ -1646,6 +2375,28 @@ function updateCalculators() {
 }
 
 function bindEvents() {
+  const depth = document.querySelector("#pcDepth");
+  for (const id of ["pcAtFace", "pcAtSplice"]) {
+    document.querySelector("#" + id).addEventListener("click", () => {
+      depth.value = id === "pcAtFace" ? 0 : depth.max;
+      updatePumpCoupling();
+    });
+  }
+  document.querySelector("#calc-pump").addEventListener("input", (event) => {
+    if (event.target.id === "pcDepthSlide") {
+      const z = event.target.valueAsNumber;
+      depth.value = z === Number(depth.max) ? z : Number(z.toFixed(3));
+    }
+    if (event.target.id === "pcAutoTilt" && !event.target.checked) {
+      document.querySelector("#pcTilt").value = 0;
+    }
+    if (event.target.id === "pcSlide") {
+      document.querySelector("#pcF2").value = Number(event.target.valueAsNumber.toPrecision(6));
+    }
+    updatePumpCoupling(event.target.id === "pcSlide");
+  });
+  updatePumpCoupling();
+
   document.querySelectorAll(".calc-tab").forEach((button) => {
     button.addEventListener("click", () => switchCalculator(button.dataset.calculator));
   });
